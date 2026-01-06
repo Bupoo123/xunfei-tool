@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>讯飞转写稿说话人修正工具（本地版）</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"PingFang SC","Microsoft YaHei",sans-serif;margin:24px;line-height:1.4}
+    .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .card{border:1px solid #ddd;border-radius:10px;padding:14px;margin:14px 0}
+    .muted{color:#666;font-size:12px}
+    table{border-collapse:collapse;width:100%}
+    th,td{border-bottom:1px solid #eee;padding:10px;text-align:left;vertical-align:top}
+    input[type="text"]{width:100%;padding:8px;border:1px solid #ccc;border-radius:8px}
+    button{padding:10px 14px;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer}
+    button.primary{border-color:#111;background:#111;color:#fff}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    .pill{display:inline-block;background:#f3f3f3;border:1px solid #e6e6e6;padding:2px 8px;border-radius:999px;font-size:12px}
+    textarea{width:100%;min-height:180px;border:1px solid #ccc;border-radius:10px;padding:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+  </style>
+</head>
+<body>
+  <h2>讯飞转写稿说话人修正工具（纯本地运行）</h2>
+  <p class="muted">
+    支持：上传 .docx → 自动识别说话人 → 输入映射 → 导出新 .txt（无后端、数据不出本机）
+  </p>
+
+  <div class="card">
+    <div class="row">
+      <input id="file" type="file" accept=".docx" />
+      <button id="btnParse" class="primary" disabled>1) 解析并识别说话人</button>
+      <span id="status" class="pill">未选择文件</span>
+    </div>
+    <p class="muted">
+      识别规则：抓取"整行末尾是时间戳"的行，形如：<code>马红叶52:08</code>、<code>说话人252:54</code>、<code>hanxu01:08:58</code> 等。
+    </p>
+  </div>
+
+  <div class="card" id="speakersCard" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <b>2) 识别到的说话人：<span id="speakerCount">0</span> 个</b>
+        <span class="muted">（左：原始识别名；右：你要改成的正确名字）</span>
+      </div>
+      <div class="row">
+        <button id="btnAutoTrim">一键清洗标点</button>
+        <button id="btnPreview">3) 预览替换结果</button>
+        <button id="btnExport" class="primary">4) 导出修改后的 TXT</button>
+      </div>
+    </div>
+
+    <div style="margin-top:10px;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:34%;">原始说话人</th>
+            <th>改为</th>
+          </tr>
+        </thead>
+        <tbody id="speakerTable"></tbody>
+      </table>
+    </div>
+
+    <div style="margin-top:14px;">
+      <b>预览（只预览前 300 行）</b>
+      <p class="muted">预览里只会替换"说话人行"，不会替换正文内容。</p>
+      <textarea id="preview" readonly></textarea>
+    </div>
+  </div>
+
+  <!-- 离线本地库：把文件放到 ./libs/ 目录 -->
+  <script src="./libs/mammoth.browser.min.js"></script>
+
+  <script>
+    // ===== 工具函数 =====
+    function normalizeName(s) {
+      // 清洗常见的识别噪声：中英文标点、首尾空白
+      return (s || "")
+        .trim()
+        .replace(/[。．，,、;；:：]$/g, "")
+        .replace(/^[\s]+|[\s]+$/g, "");
+    }
+
+    function isLikelySpeakerLine(line) {
+      // 识别：整行末尾是时间戳（mm:ss 或 hh:mm:ss），前面是"名字/说话人/英文ID"等
+      // 例：马红叶52:08 ；说话人252:54 ；hanxu01:08:58
+      const re = /^\s*(.+?)(\d{1,2}:\d{2}(?::\d{2})?)\s*$/;
+      const m = line.match(re);
+      if (!m) return null;
+
+      const rawNamePart = m[1];
+      const time = m[2];
+
+      const name = normalizeName(rawNamePart);
+      if (!name) return null;
+
+      // 启发式过滤：名字过长通常不是说话人行
+      if (name.length > 24) return null;
+
+      // 过滤一些"正文里偶然出现 12:34"的情况：要求 name 部分不包含空格太多
+      const spaceCount = (rawNamePart.match(/\s/g) || []).length
+      if (spaceCount > 2) return null;
+
+      return { name, time };
+    }
+
+    function buildMappingFromUI() {
+      const mapping = new Map();
+      for (const tr of document.querySelectorAll("#speakerTable tr")) {
+        const from = tr.dataset.from;
+        const to = tr.querySelector("input").value.trim();
+        mapping.set(from, to || from);
+      }
+      return mapping;
+    }
+
+    function applyReplacement(lines, mapping) {
+      // 只替换说话人行：把"name + time"重组为 "mappedName + time"
+      const re = /^\s*(.+?)(\d{1,2}:\d{2}(?::\d{2})?)\s*$/;
+
+      return lines.map(line => {
+        const hit = isLikelySpeakerLine(line);
+        if (!hit) return line;
+
+        const { name, time } = hit;
+        const newName = mapping.get(name) ?? name;
+        // 统一输出格式：新名字 + 时间戳（紧贴）
+        return `${newName}${time}`;
+      });
+    }
+
+    function downloadTxtFromLines(lines, filename) {
+      // 将行数组用换行符连接成文本
+      const text = lines.join("\n");
+      
+      // 创建 Blob 对象，使用 UTF-8 编码
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      
+      // 创建下载链接并触发下载
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    // ===== 页面逻辑 =====
+    const elFile = document.getElementById("file");
+    const btnParse = document.getElementById("btnParse");
+    const status = document.getElementById("status");
+    const speakersCard = document.getElementById("speakersCard");
+    const speakerCount = document.getElementById("speakerCount");
+    const speakerTable = document.getElementById("speakerTable");
+    const preview = document.getElementById("preview");
+    const btnPreview = document.getElementById("btnPreview");
+    const btnExport = document.getElementById("btnExport");
+    const btnAutoTrim = document.getElementById("btnAutoTrim");
+
+    let rawLines = [];
+    let originalFilename = "transcript.docx";
+
+    elFile.addEventListener("change", () => {
+      const f = elFile.files?.[0];
+      if (!f) {
+        btnParse.disabled = true;
+        status.textContent = "未选择文件";
+        return;
+      }
+      originalFilename = f.name;
+      btnParse.disabled = false;
+      status.textContent = `已选择：${f.name}`;
+    });
+
+    btnParse.addEventListener("click", async () => {
+      try {
+        const f = elFile.files?.[0];
+        if (!f) return;
+
+        status.textContent = "解析中...";
+        const buf = await f.arrayBuffer();
+
+        // 1) 从 docx 提取纯文本（保留换行）
+        const result = await window.mammoth.extractRawText({ arrayBuffer: buf });
+        const text = (result?.value || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        rawLines = text.split("\n");
+
+        // 2) 扫描说话人
+        const speakers = [];
+        const seen = new Set();
+
+        for (const line of rawLines) {
+          const hit = isLikelySpeakerLine(line);
+          if (!hit) continue;
+          const n = hit.name;
+          if (!seen.has(n)) {
+            seen.add(n);
+            speakers.push(n);
+          }
+        }
+
+        // 渲染表格
+        speakerTable.innerHTML = "";
+        for (const sp of speakers) {
+          const tr = document.createElement("tr");
+          tr.dataset.from = sp;
+          tr.innerHTML = `
+            <td><code>${sp}</code></td>
+            <td><input type="text" value="${sp}" placeholder="输入正确名字（留空=不改）" /></td>
+          `;
+          speakerTable.appendChild(tr);
+        }
+
+        speakerCount.textContent = String(speakers.length);
+        speakersCard.style.display = "block";
+        status.textContent = `完成：识别到 ${speakers.length} 个说话人`;
+
+        // 默认生成一次预览
+        const mapping = buildMappingFromUI();
+        const replaced = applyReplacement(rawLines, mapping);
+        preview.value = replaced.slice(0, 300).join("\n");
+
+      } catch (e) {
+        console.error(e);
+        status.textContent = "解析失败（请确认 libs 引入正确，且文件是 docx）";
+        alert("解析失败：\n" + (e?.message || String(e)));
+      }
+    });
+
+    btnAutoTrim.addEventListener("click", () => {
+      for (const tr of document.querySelectorAll("#speakerTable tr")) {
+        const inp = tr.querySelector("input");
+        inp.value = normalizeName(inp.value);
+      }
+      status.textContent = "已清洗输入框末尾标点";
+    });
+
+    btnPreview.addEventListener("click", () => {
+      if (!rawLines.length) return;
+      const mapping = buildMappingFromUI();
+      const replaced = applyReplacement(rawLines, mapping);
+      preview.value = replaced.slice(0, 300).join("\n");
+      status.textContent = "预览已更新";
+    });
+
+    btnExport.addEventListener("click", () => {
+      if (!rawLines.length) return;
+      const mapping = buildMappingFromUI();
+      const replaced = applyReplacement(rawLines, mapping);
+
+      const outName = originalFilename.replace(/\.docx$/i, "") + "-fixed.txt";
+      status.textContent = "导出中...";
+      downloadTxtFromLines(replaced, outName);
+      status.textContent = `已导出：${outName}`;
+    });
+  </script>
+</body>
+</html>
+
